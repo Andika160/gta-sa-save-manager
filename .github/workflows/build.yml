@@ -25,16 +25,30 @@ jobs:
               sed -i -E 's/compileSdk(Version)?[ =]+flutter\.compileSdkVersion/compileSdk = 36/' "$f"
             fi
           done
-          grep -n compileSdk android/app/build.gradle* || true
+          cat > /tmp/patch.kts <<'EOF'
+          subprojects {
+              afterEvaluate {
+                  extensions.findByName("android")?.withGroovyBuilder {
+                      "compileSdkVersion"(36)
+                  }
+              }
+          }
+
+          EOF
+          if [ -f android/build.gradle.kts ]; then
+            cat /tmp/patch.kts android/build.gradle.kts > /tmp/new.kts
+            mv /tmp/new.kts android/build.gradle.kts
+          fi
+          head -12 android/build.gradle.kts || true
       - run: flutter pub get
       - name: Build APK (dengan retry)
         run: |
           for i in 1 2 3; do
             flutter build apk --release && exit 0
             echo "Percobaan $i gagal, coba lagi..."
-            sleep 60
+            sleep 30
           done
-          exit 1 
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: gta-sa-save-manager-apk
