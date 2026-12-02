@@ -1,6 +1,6 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
@@ -12,7 +12,7 @@ class App extends StatelessWidget {
   const App({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'GTA SA Save Manager',
+        title: 'SA Save Manager',
         theme: ThemeData(
             colorSchemeSeed: Colors.orange,
             brightness: Brightness.dark,
@@ -24,12 +24,21 @@ class App extends StatelessWidget {
 final slotRe = RegExp(r'^GTASAsf(\d+)\.b$', caseSensitive: false);
 final bakRe = RegExp(r'^(GTASAsf\d+)_(\d{8}_\d{6})\.b$', caseSensitive: false);
 
+const autoNote = 'Auto-backup';
+const safetyNote = 'Pengaman otomatis sebelum restore';
+const autoNotes = {autoNote, safetyNote};
+
 String two(int n) => n.toString().padLeft(2, '0');
 String stamp(DateTime d) =>
     '${d.year}${two(d.month)}${two(d.day)}_${two(d.hour)}${two(d.minute)}${two(d.second)}';
 String fmt(DateTime d) =>
     '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}';
 String size(int b) => '${(b / 1024).toStringAsFixed(1)} KB';
+
+String slotOf(File f) => bakRe.firstMatch(p.basename(f.path))!.group(1)!;
+String stampOf(File f) => bakRe.firstMatch(p.basename(f.path))!.group(2)!;
+int slotNum(String s) => int.parse(RegExp(r'\d+').firstMatch(s)!.group(0)!);
+File sidecar(String backupFilePath) => File('$backupFilePath.txt');
 
 class Home extends StatefulWidget {
   const Home({super.key});
@@ -43,6 +52,8 @@ class _HomeState extends State<Home> {
   String backupPath = '/storage/emulated/0/GTASA_SaveBackups';
   Map<String, String> notes = {};
   List<File> slots = [], backups = [];
+  bool auto = true;
+  int keep = 10; // 0 = tanpa batas
   int tab = 0;
   bool ready = false;
 
@@ -56,11 +67,13 @@ class _HomeState extends State<Home> {
     prefs = await SharedPreferences.getInstance();
     savePath = prefs.getString('savePath');
     backupPath = prefs.getString('backupPath') ?? backupPath;
-    notes = Map<String, String>.from(jsonDecode(prefs.getString('notes') ?? '{}'));
+    auto = prefs.getBool('auto') ?? true;
+    keep = prefs.getInt('keep') ?? 10;
     await Permission.manageExternalStorage.request();
     await Permission.storage.request();
     ready = true;
     refresh();
+    await autoBackup();
   }
 
   void toast(String m) =>
@@ -82,15 +95,36 @@ class _HomeState extends State<Home> {
   }
 
   void refresh() {
+    final s = list(savePath, slotRe)
+      ..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
+    final bk = list(backupPath, bakRe)
+      ..sort((a, b) => stampOf(b).compareTo(stampOf(a)));
+    final n = <String, String>{};
+    for (final f in bk) {
+      try {
+        final sc = sidecar(f.path);
+        if (sc.existsSync()) n[p.basename(f.path)] = sc.readAsStringSync().trim();
+      } catch (_) {}
+    }
     setState(() {
-      slots = list(savePath, slotRe)
-        ..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
-      backups = list(backupPath, bakRe)
-        ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+      slots = s;
+      backups = bk;
+      notes = n;
     });
   }
 
-  Future<void> saveNotes() => prefs.setString('notes', jsonEncode(notes));
+  Future<void> saveNote(File b, String text) async {
+    final sc = sidecar(b.path);
+    try {
+      if (text.isEmpty) {
+        if (sc.existsSync()) await sc.delete();
+      } else {
+        await sc.writeAsString(text);
+      }
+    } catch (e) {
+      toast('Gagal simpan label: $e');
+    }
+  }
 
   Future<void> pick(bool isSave) async {
     final dir = await FilePicker.platform.getDirectoryPath();
@@ -144,42 +178,106 @@ class _HomeState extends State<Home> {
     );
   }
 
-  Future<void> backup(File f, {String? note}) async {
+  Future<void> backup(File f, {String? note, bool quiet = false}) async {
     try {
       await Directory(backupPath).create(recursive: true);
       final name =
           '${p.basenameWithoutExtension(f.path)}_${stamp(DateTime.now())}.b';
-      await f.copy(p.join(backupPath, name));
-      if (note != null && note.isNotEmpty) {
-        notes[name] = note;
-        await saveNotes();
-      }
-      toast('Backup dibuat: $name');
+      final dest = await f.copy(p.join(backupPath, name));
+      if (note != null && note.isNotEmpty) await saveNote(dest, note);
+      if (!quiet) toast('Backup dibuat: $name');
     } catch (e) {
       toast('Gagal backup: $e');
     }
     refresh();
+    await prune();
   }
+
+  // Hapus backup lama per slot. Backup berlabel buatan pengguna tidak disentuh.
+  Future<void> prune() async {
+    if (keep == 0) return;
+    final groups = <String, List<File>>{};
+    for (final b in backups) {
+      groups.putIfAbsent(slotOf(b).toLowerCase(), () => []).add(b);
+    }
+    var deleted = false;
+    for (final g in groups.values) {
+      var count = g.length;
+      for (final b in g.reversed) {
+        if (count <= keep) break;
+        final n = notes[p.basename(b.path)] ?? '';
+        if (n.isEmpty || autoNotes.contains(n)) {
+          try {
+            await b.delete();
+            final sc = sidecar(b.path);
+            if (sc.existsSync()) await sc.delete();
+            count--;
+            deleted = true;
+          } catch (_) {}
+        }
+      }
+    }
+    if (deleted) refresh();
+  }
+
+  Future<void> autoBackup() async {
+    if (!auto || savePath == null) return;
+    var made = 0;
+    for (final f in List<File>.from(slots)) {
+      final slot = p.basenameWithoutExtension(f.path).toLowerCase();
+      final last = backups
+          .where((b) => slotOf(b).toLowerCase() == slot)
+          .firstOrNull;
+      if (last != null &&
+          listEquals(await f.readAsBytes(), await last.readAsBytes())) {
+        continue;
+      }
+      await backup(f, note: autoNote, quiet: true);
+      made++;
+    }
+    if (made > 0) toast('Auto-backup: $made slot');
+  }
+
+  File slotFile(int n) {
+    for (final f in slots) {
+      if (slotNum(p.basenameWithoutExtension(f.path)) == n) return f;
+    }
+    return File(p.join(savePath!, 'GTASAsf$n.b'));
+  }
+
+  Future<int?> pickSlot(int original) => showDialog<int>(
+        context: context,
+        builder: (c) => SimpleDialog(
+          title: const Text('Restore ke slot mana?'),
+          children: [
+            for (var n = 1; n <= 8; n++)
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(c, n),
+                child: Text(
+                    'Slot $n${n == original ? ' (asal)' : ''} - ${slotFile(n).existsSync() ? 'terisi, akan ditimpa' : 'kosong'}'),
+              ),
+          ],
+        ),
+      );
 
   Future<void> restore(File b) async {
     if (savePath == null) {
       toast('Pilih folder save dulu di Pengaturan');
       return;
     }
-    final slot = bakRe.firstMatch(p.basename(b.path))!.group(1)!;
-    final target = File(p.join(savePath!, '$slot.b'));
-    final ok = await confirm(
-        'Restore ke $slot.b?',
-        target.existsSync()
-            ? 'File save saat ini akan ditimpa. Backup pengaman dibuat otomatis.'
-            : 'Slot ini kosong, file akan dibuat.');
-    if (!ok) return;
+    final n = await pickSlot(slotNum(slotOf(b)));
+    if (n == null) return;
+    final target = slotFile(n);
+    final exists = target.existsSync();
+    if (exists &&
+        !await confirm('Timpa slot $n?',
+            'Save saat ini akan ditimpa. Backup pengaman dibuat otomatis.')) {
+      return;
+    }
     try {
-      if (target.existsSync()) {
-        await backup(target, note: 'Pengaman otomatis sebelum restore');
-      }
+      if (exists) await backup(target, note: safetyNote, quiet: true);
       await b.copy(target.path);
-      toast('Restore berhasil');
+      toast('Restore ke slot $n berhasil');
     } catch (e) {
       toast('Gagal restore: $e');
     }
@@ -187,24 +285,41 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> editNote(File b) async {
-    final name = p.basename(b.path);
-    final n = await askNote(notes[name] ?? '');
+    final n = await askNote(notes[p.basename(b.path)] ?? '');
     if (n == null) return;
-    notes[name] = n;
-    await saveNotes();
-    setState(() {});
+    await saveNote(b, n);
+    refresh();
   }
 
   Future<void> remove(File b) async {
     if (!await confirm('Hapus backup?', p.basename(b.path))) return;
     try {
       await b.delete();
-      notes.remove(p.basename(b.path));
-      await saveNotes();
+      final sc = sidecar(b.path);
+      if (sc.existsSync()) await sc.delete();
     } catch (e) {
       toast('Gagal hapus: $e');
     }
     refresh();
+  }
+
+  Future<void> pickKeep() async {
+    final v = await showDialog<int>(
+      context: context,
+      builder: (c) => SimpleDialog(
+        title: const Text('Batas backup per slot'),
+        children: [
+          for (final n in [5, 10, 20, 0])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(c, n),
+              child: Text(n == 0 ? 'Tanpa batas' : '$n terbaru'),
+            ),
+        ],
+      ),
+    );
+    if (v == null) return;
+    await prefs.setInt('keep', v);
+    setState(() => keep = v);
   }
 
   Widget empty(String t) => Center(
@@ -222,7 +337,7 @@ class _HomeState extends State<Home> {
         padding: const EdgeInsets.all(12),
         child: FilledButton.icon(
           onPressed: () async {
-            for (final f in slots) {
+            for (final f in List<File>.from(slots)) {
               await backup(f);
             }
           },
@@ -284,6 +399,22 @@ class _HomeState extends State<Home> {
             title: const Text('Folder backup'),
             subtitle: Text(backupPath),
             onTap: () => pick(false)),
+        SwitchListTile(
+            secondary: const Icon(Icons.autorenew),
+            title: const Text('Auto-backup saat aplikasi dibuka'),
+            subtitle: const Text('Hanya jika isi slot berbeda dari backup terakhir'),
+            value: auto,
+            onChanged: (v) async {
+              await prefs.setBool('auto', v);
+              setState(() => auto = v);
+            }),
+        ListTile(
+            leading: const Icon(Icons.layers),
+            title: const Text('Batas backup per slot'),
+            subtitle: Text(keep == 0
+                ? 'Tanpa batas'
+                : '$keep terbaru. Backup berlabel buatanmu tidak dihapus otomatis'),
+            onTap: pickKeep),
         ListTile(
             leading: const Icon(Icons.lock_open),
             title: const Text('Izin akses semua file'),
@@ -299,7 +430,7 @@ class _HomeState extends State<Home> {
     final pages = [slotsPage(), backupsPage(), settingsPage()];
     return Scaffold(
       appBar: AppBar(
-        title: const Text('GTA SA Save Manager'),
+        title: const Text('SA Save Manager'),
         actions: [
           IconButton(onPressed: refresh, icon: const Icon(Icons.refresh))
         ],
