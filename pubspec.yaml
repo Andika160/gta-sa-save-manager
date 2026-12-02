@@ -1,0 +1,15 @@
+name: gta_sa_save_manager
+description: Manajer backup dan restore save GTA San Andreas.
+publish_to: none
+version: 1.0.0+1
+environment:
+  sdk: ">=3.3.0 <5.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+  file_picker: ^8.1.2
+  permission_handler: ^11.3.1
+  shared_preferences: ^2.3.2
+  path: ^1.9.0
+flutter:
+  uses-material-design: true 
